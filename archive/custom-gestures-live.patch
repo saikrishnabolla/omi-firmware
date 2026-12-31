@@ -1,0 +1,206 @@
+diff -ru --exclude v2.9.0 --exclude build firmware/omi/src/lib/core/button.c firmware-mod/omi/src/lib/core/button.c
+--- firmware/omi/src/lib/core/button.c	2026-12-09 23:45:07
++++ firmware-mod/omi/src/lib/core/button.c	2026-12-10 05:15:39
+@@ -14,6 +14,7 @@
+ #include <zephyr/sys/poweroff.h>
+ 
+ #include "battery.h"
++#include "capture_mute.h"
+ #include "dock_wake.h"
+ #include "end_checkpoint.h"
+ #include "haptic.h"
+@@ -101,9 +102,14 @@
+     }
+ }
+ 
++static uint32_t btn_press_start_time;
++static uint32_t btn_release_time;
++
+ static inline void notify_unpress()
+ {
+     final_button_state[0] = BUTTON_RELEASE;
++    /* Custom build: second word carries how long the button was held, in ms. */
++    final_button_state[1] = (int) MIN((btn_release_time - btn_press_start_time) * BUTTON_CHECK_INTERVAL, 60000U);
+     LOG_INF("Button released");
+     struct bt_conn *conn = get_current_connection();
+     if (conn != NULL) {
+@@ -293,11 +299,23 @@
+ } ButtonEvent;
+ 
+ static uint32_t current_time = 0;
+-static uint32_t btn_press_start_time;
+-static uint32_t btn_release_time;
+ static uint32_t btn_last_tap_time;
+ static bool btn_is_pressed;
++static bool btn_hold_notified;
+ 
++/* Custom build: with no phone or Mac connected, a single tap toggles the
++ * persistent capture mute. One long buzz means muted, one short buzz means
++ * recording. */
++static void local_toggle_mute(void)
++{
++    bool mute = !capture_mute_is_set();
++    if (capture_mute_set(mute) == 0) {
++        play_haptic_milli(mute ? 400 : 100);
++    } else {
++        play_haptic_milli(40);
++    }
++}
++
+ static u_int8_t btn_last_event = BUTTON_EVENT_NONE;
+ 
+ void check_button_level(struct k_work *work_item)
+@@ -347,12 +365,26 @@
+         event = BUTTON_EVENT_LONG_PRESS;
+     }
+ 
++    // Hold start: sent once when the press passes the tap limit (push-to-talk)
++    if (btn_is_pressed && !btn_hold_notified &&
++        (current_time - btn_press_start_time) * BUTTON_CHECK_INTERVAL > TAP_THRESHOLD) {
++        btn_hold_notified = true;
++        notify_press();
++    }
++    if (!btn_is_pressed) {
++        btn_hold_notified = false;
++    }
++
+     // Single tap
+     if (event == BUTTON_EVENT_SINGLE_TAP) {
+         LOG_INF("single tap detected\n");
+         btn_last_event = event;
+ 
+-        notify_tap();
++        if (get_current_connection() == NULL) {
++            local_toggle_mute();
++        } else {
++            notify_tap();
++        }
+     }
+ 
+     // Double tap
+diff -ru --exclude v2.9.0 --exclude build firmware/omi/src/lib/core/capture_mute.c firmware-mod/omi/src/lib/core/capture_mute.c
+--- firmware/omi/src/lib/core/capture_mute.c	2026-12-09 23:45:07
++++ firmware-mod/omi/src/lib/core/capture_mute.c	2026-12-10 05:15:09
+@@ -16,8 +16,27 @@
+ #endif
+ }
+ 
++static volatile bool live_only_active;
++
++void capture_mute_set_live_only(bool live_only)
++{
++    live_only_active = live_only && capture_mute_is_set();
++    LOG_INF("Live-only %s", live_only_active ? "on" : "off");
++}
++
++bool capture_mute_live_only(void)
++{
++    return live_only_active && capture_mute_is_set();
++}
++
++bool capture_mute_should_tx(void)
++{
++    return !capture_mute_is_set() || live_only_active;
++}
++
+ int capture_mute_set(bool muted)
+ {
++    live_only_active = false;
+     int err = app_settings_save_muted(muted ? 1U : 0U);
+     if (err) {
+         LOG_ERR("Failed to persist mute=%u (err %d)", muted ? 1U : 0U, err);
+diff -ru --exclude v2.9.0 --exclude build firmware/omi/src/lib/core/capture_mute.h firmware-mod/omi/src/lib/core/capture_mute.h
+--- firmware/omi/src/lib/core/capture_mute.h	2026-12-09 23:45:07
++++ firmware-mod/omi/src/lib/core/capture_mute.h	2026-12-10 05:15:08
+@@ -24,6 +24,17 @@
+  */
+ bool capture_mute_should_capture(void);
+ 
++/**
++ * Live-only mode (custom build). Volatile: the persisted mute stays set, so
++ * nothing is stored on the SD card, but frames may still go out over BLE to a
++ * connected client. Cleared on disconnect, on reboot and by any mute change.
++ */
++void capture_mute_set_live_only(bool live_only);
++bool capture_mute_live_only(void);
++
++/** True when a frame may be sent over BLE (not muted, or live-only). */
++bool capture_mute_should_tx(void);
++
+ /** Re-apply persisted mute after SD init (boot) or remount. */
+ void capture_mute_apply_runtime(void);
+ 
+diff -ru --exclude v2.9.0 --exclude build firmware/omi/src/lib/core/power_control_gatt.h firmware-mod/omi/src/lib/core/power_control_gatt.h
+--- firmware/omi/src/lib/core/power_control_gatt.h	2026-12-09 23:45:07
++++ firmware-mod/omi/src/lib/core/power_control_gatt.h	2026-12-10 05:15:15
+@@ -10,6 +10,8 @@
+     OMI_POWER_CMD_ACTIVE = 0x00,
+     OMI_POWER_CMD_POWER_OFF = 0x01,
+     OMI_POWER_CMD_PAUSE_CAPTURE = 0x02,
++    /* Custom build: stay muted for storage, but allow live BLE audio. */
++    OMI_POWER_CMD_LIVE_ONLY = 0x03,
+ } omi_power_cmd_t;
+ 
+ /* Implemented by the transport's dedicated shutdown thread. */
+@@ -28,12 +30,21 @@
+     if (command == OMI_POWER_CMD_POWER_OFF) {
+         return power_control_schedule_off() < 0 ? BT_GATT_ERR(BT_ATT_ERR_UNLIKELY) : len;
+     }
+-    if (command != OMI_POWER_CMD_ACTIVE && command != OMI_POWER_CMD_PAUSE_CAPTURE) {
++    if (command != OMI_POWER_CMD_ACTIVE && command != OMI_POWER_CMD_PAUSE_CAPTURE &&
++        command != OMI_POWER_CMD_LIVE_ONLY) {
+         return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+     }
+     if (power_control_off_pending()) {
+         return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+     }
++    if (command == OMI_POWER_CMD_LIVE_ONLY) {
++        /* Persist the mute first so storage stays blocked even if power fails. */
++        if (capture_mute_set(true)) {
++            return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
++        }
++        capture_mute_set_live_only(true);
++        return len;
++    }
+     /* One durable pause owner for both UUIDs: disconnect/AAD cannot unmute.
+      * Keep sampling policy owned by mic.c; explicit mute gates TX and storage. */
+     if (capture_mute_set(command == OMI_POWER_CMD_PAUSE_CAPTURE)) {
+@@ -46,6 +57,9 @@
+ {
+     if (off || power_control_off_pending()) {
+         return OMI_POWER_CMD_POWER_OFF;
++    }
++    if (capture_mute_live_only()) {
++        return OMI_POWER_CMD_LIVE_ONLY;
+     }
+     return capture_mute_is_set() ? OMI_POWER_CMD_PAUSE_CAPTURE : OMI_POWER_CMD_ACTIVE;
+ }
+diff -ru --exclude v2.9.0 --exclude build firmware/omi/src/lib/core/transport.c firmware-mod/omi/src/lib/core/transport.c
+--- firmware/omi/src/lib/core/transport.c	2026-12-09 23:45:07
++++ firmware-mod/omi/src/lib/core/transport.c	2026-12-10 05:15:21
+@@ -1317,6 +1317,7 @@
+     mtu_recheck_attempts = 0;
+ 
+     is_connected = false;
++    capture_mute_set_live_only(false);
+ 
+     if (IS_ENABLED(CONFIG_SHELL_BT_NUS)) {
+         shell_bt_nus_disable();
+@@ -1701,7 +1702,7 @@
+ 
+ bool transport_audio_streaming(struct bt_conn *conn)
+ {
+-    return conn && capture_mute_should_capture() && current_mtu >= MINIMAL_PACKET_SIZE &&
++    return conn && capture_mute_should_tx() && current_mtu >= MINIMAL_PACKET_SIZE &&
+            bt_gatt_is_subscribed(conn, &audio_service.attrs[1], BT_GATT_CCC_NOTIFY);
+ }
+ 
+@@ -1919,7 +1920,7 @@
+ 
+             bool sent = false;
+             /* Issue #5054: a mute also stops frames already queued from reaching the phone. */
+-            if (conn && is_subscribed && capture_mute_should_capture()) {
++            if (conn && is_subscribed && capture_mute_should_tx()) {
+                 sent = push_to_gatt(conn);
+             }
+ 

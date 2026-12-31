@@ -1,0 +1,943 @@
+diff -ru --exclude v2.9.0 --exclude out-* --exclude mod-extra.conf --exclude build fw-3026/firmware/omi/omi.conf fw-3026-mod/omi/omi.conf
+--- fw-3026/firmware/omi/omi.conf	2026-12-07 15:18:02
++++ fw-3026-mod/omi/omi.conf	2026-12-10 21:56:29
+@@ -89,7 +89,14 @@
+ CONFIG_BT=y
+ CONFIG_BT_PERIPHERAL=y
+ CONFIG_BT_MAX_CONN=1
+-CONFIG_BT_MAX_PAIRED=1
++CONFIG_BT_MAX_PAIRED=4
++
++# Custom build: pairings are saved through restarts, and a new pairing is
++# accepted only while the button-opened pairing window is open.
++CONFIG_BT_SETTINGS=y
++CONFIG_BT_SMP_APP_PAIRING_ACCEPT=y
++CONFIG_BT_SMP_ENFORCE_MITM=n
++CONFIG_BT_KEYS_OVERWRITE_OLDEST=y
+ CONFIG_BT_DEVICE_APPEARANCE=22
+ CONFIG_BT_GATT_DYNAMIC_DB=y
+ CONFIG_BT_DEVICE_NAME_DYNAMIC=y
+@@ -242,3 +249,4 @@
+ CONFIG_MCUMGR_GRP_IMG_STATUS_HOOKS=y
+ 
+ CONFIG_MCUMGR_GRP_IMG_UPLOAD_CHECK_HOOK=y
++CONFIG_MCUMGR_TRANSPORT_BT_PERM_RW_ENCRYPT=y
+diff -ru --exclude v2.9.0 --exclude out-* --exclude mod-extra.conf --exclude build fw-3026/firmware/omi/src/haptic.c fw-3026-mod/omi/src/haptic.c
+--- fw-3026/firmware/omi/src/haptic.c	2026-12-07 15:18:02
++++ fw-3026-mod/omi/src/haptic.c	2026-12-10 17:12:49
+@@ -41,7 +41,7 @@
+     BT_GATT_PRIMARY_SERVICE(&haptic_service_uuid),
+     BT_GATT_CHARACTERISTIC(&haptic_char_uuid.uuid,
+                            BT_GATT_CHRC_WRITE,
+-                           BT_GATT_PERM_WRITE,
++                           BT_GATT_PERM_WRITE_ENCRYPT,
+                            NULL,
+                            haptic_write_handler,
+                            NULL),
+diff -ru --exclude v2.9.0 --exclude out-* --exclude mod-extra.conf --exclude build fw-3026/firmware/omi/src/lib/core/accel.c fw-3026-mod/omi/src/lib/core/accel.c
+--- fw-3026/firmware/omi/src/lib/core/accel.c	2026-12-07 15:18:02
++++ fw-3026-mod/omi/src/lib/core/accel.c	2026-12-10 17:12:49
+@@ -31,11 +31,11 @@
+     BT_GATT_PRIMARY_SERVICE(&accel_uuid), // primary description
+     BT_GATT_CHARACTERISTIC(&accel_uuid_x.uuid,
+                            BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
+-                           BT_GATT_PERM_READ,
++                           BT_GATT_PERM_READ_ENCRYPT,
+                            accel_data_read_characteristic,
+                            NULL,
+                            NULL),                                                          // data type
+-    BT_GATT_CCC(accel_ccc_config_changed_handler, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE), // scheduler
++    BT_GATT_CCC(accel_ccc_config_changed_handler, BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT), // scheduler
+ };
+ static struct bt_gatt_service accel_service = BT_GATT_SERVICE(accel_service_attr);
+ 
+diff -ru --exclude v2.9.0 --exclude out-* --exclude mod-extra.conf --exclude build fw-3026/firmware/omi/src/lib/core/button.c fw-3026-mod/omi/src/lib/core/button.c
+--- fw-3026/firmware/omi/src/lib/core/button.c	2026-12-07 15:18:02
++++ fw-3026-mod/omi/src/lib/core/button.c	2026-12-10 17:12:49
+@@ -13,6 +13,7 @@
+ #include <zephyr/sys/byteorder.h>
+ #include <zephyr/sys/poweroff.h>
+ 
++#include "capture_mute.h"
+ #include "dock_wake.h"
+ #include "end_checkpoint.h"
+ #include "haptic.h"
+@@ -29,6 +30,7 @@
+ LOG_MODULE_REGISTER(button, CONFIG_LOG_DEFAULT_LEVEL);
+ 
+ extern bool is_off;
++extern void set_led_state(void);
+ 
+ static void button_ccc_config_changed_handler(const struct bt_gatt_attr *attr, uint16_t value);
+ static ssize_t button_data_read_characteristic(struct bt_conn *conn,
+@@ -46,11 +48,11 @@
+     BT_GATT_PRIMARY_SERVICE(&button_uuid),
+     BT_GATT_CHARACTERISTIC(&button_characteristic_data_uuid.uuid,
+                            BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
+-                           BT_GATT_PERM_READ,
++                           BT_GATT_PERM_READ_ENCRYPT,
+                            button_data_read_characteristic,
+                            NULL,
+                            NULL),
+-    BT_GATT_CCC(button_ccc_config_changed_handler, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
++    BT_GATT_CCC(button_ccc_config_changed_handler, BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT),
+ };
+ 
+ static struct bt_gatt_service button_service = BT_GATT_SERVICE(button_service_attr);
+@@ -100,9 +102,14 @@
+     }
+ }
+ 
++static uint32_t btn_press_start_time;
++static uint32_t btn_release_time;
++
+ static inline void notify_unpress()
+ {
+     final_button_state[0] = BUTTON_RELEASE;
++    /* Custom build: second word carries how long the button was held, in ms. */
++    final_button_state[1] = (int) MIN((btn_release_time - btn_press_start_time) * BUTTON_CHECK_INTERVAL, 60000U);
+     LOG_INF("Button released");
+     struct bt_conn *conn = get_current_connection();
+     if (conn != NULL) {
+@@ -287,16 +294,39 @@
+     BUTTON_EVENT_NONE,
+     BUTTON_EVENT_SINGLE_TAP,
+     BUTTON_EVENT_DOUBLE_TAP,
++    BUTTON_EVENT_TRIPLE_TAP,
++    BUTTON_EVENT_QUAD_TAP,
+     BUTTON_EVENT_LONG_PRESS,
+     BUTTON_EVENT_RELEASE
+ } ButtonEvent;
+ 
+ static uint32_t current_time = 0;
+-static uint32_t btn_press_start_time;
+-static uint32_t btn_release_time;
+ static uint32_t btn_last_tap_time;
++static uint8_t btn_tap_count;
+ static bool btn_is_pressed;
+ 
++/* Custom build: taps are counted. After the last tap, wait this long for
++ * another one before deciding (1 tap, 2 taps, 3 taps = open the pairing
++ * window, 4 taps = power off). */
++#define TAP_GAP_MS 450
++/* While the pairing window is open, holding this long clears all pairings. */
++#define PAIRING_WIPE_HOLD_MS 10000
++static bool btn_hold_notified;
++static bool btn_wipe_done;
++
++/* Custom build: with no phone or Mac connected, a single tap toggles the
++ * persistent capture mute. One long buzz means muted, one short buzz means
++ * recording. */
++static void local_toggle_mute(void)
++{
++    bool mute = !capture_mute_is_set();
++    if (capture_mute_set(mute) == 0) {
++        play_haptic_milli(mute ? 400 : 100);
++    } else {
++        play_haptic_milli(40);
++    }
++}
++
+ static u_int8_t btn_last_event = BUTTON_EVENT_NONE;
+ 
+ void check_button_level(struct k_work *work_item)
+@@ -311,31 +341,43 @@
+     if (btn_state == BUTTON_PRESSED && !btn_is_pressed) {
+         btn_is_pressed = true;
+         btn_press_start_time = current_time;
++        btn_last_event = BUTTON_EVENT_NONE; /* each press starts a fresh gesture */
++        btn_wipe_done = false;
++        if (get_current_connection() != NULL) {
++            mic_wake(); /* get a sleeping mic going before the hold is confirmed */
++        }
+     } else if (btn_state == BUTTON_RELEASED && btn_is_pressed) {
+         btn_is_pressed = false;
+         btn_release_time = current_time;
+ 
+-        // Check for double tap
++        /* Letting go of a hold-to-talk ends the live stream right away. */
++        if (btn_hold_notified && capture_mute_live_only()) {
++            capture_mute_set_live_only(false);
++            set_led_state();
++        }
++
+         uint32_t press_duration = (btn_release_time - btn_press_start_time) * BUTTON_CHECK_INTERVAL;
+         if (press_duration < TAP_THRESHOLD) {
+-            if (btn_last_tap_time > 0 &&
+-                (current_time - btn_last_tap_time) * BUTTON_CHECK_INTERVAL < DOUBLE_TAP_WINDOW) {
+-                notify_double_tap();
+-                event = BUTTON_EVENT_DOUBLE_TAP;
+-                btn_last_tap_time = 0; // Reset double-tap / single-tap detection
+-            } else {
+-                btn_last_tap_time = current_time;
++            if (btn_tap_count < 255) {
++                btn_tap_count++;
+             }
++            btn_last_tap_time = current_time;
++        } else {
++            btn_tap_count = 0;
+         }
+     }
+ 
+-    // Check for single tap
+     if (btn_state == BUTTON_RELEASED && !btn_is_pressed) {
+-        uint32_t press_duration = (btn_release_time - btn_press_start_time) * BUTTON_CHECK_INTERVAL;
+-        if (press_duration < TAP_THRESHOLD && btn_last_tap_time > 0 &&
+-            (current_time - btn_press_start_time) * BUTTON_CHECK_INTERVAL > TAP_THRESHOLD) {
+-            event = BUTTON_EVENT_SINGLE_TAP;
+-            btn_last_tap_time = 0;
++        if (btn_tap_count > 0) {
++            /* Four taps decide at once; fewer wait for a possible next tap. */
++            if (btn_tap_count >= 4 || (current_time - btn_last_tap_time) * BUTTON_CHECK_INTERVAL >= TAP_GAP_MS) {
++                event = btn_tap_count >= 4   ? BUTTON_EVENT_QUAD_TAP
++                        : btn_tap_count == 3 ? BUTTON_EVENT_TRIPLE_TAP
++                        : btn_tap_count == 2 ? BUTTON_EVENT_DOUBLE_TAP
++                                             : BUTTON_EVENT_SINGLE_TAP;
++                btn_tap_count = 0;
++                btn_last_tap_time = 0;
++            }
+         } else if ((current_time - btn_press_start_time) * BUTTON_CHECK_INTERVAL > TAP_THRESHOLD) {
+             event = BUTTON_EVENT_RELEASE;
+         }
+@@ -346,33 +388,83 @@
+         event = BUTTON_EVENT_LONG_PRESS;
+     }
+ 
++    // Hold start: sent once when the press passes the tap limit (push-to-talk)
++    if (btn_is_pressed && !btn_hold_notified &&
++        (current_time - btn_press_start_time) * BUTTON_CHECK_INTERVAL > TAP_THRESHOLD) {
++        btn_hold_notified = true;
++        btn_tap_count = 0;
++        notify_press();
++        /* Hold-to-talk: while held, stream live audio without storing it. */
++        if (get_current_connection() != NULL && capture_mute_is_set() && !pairing_window_active()) {
++            capture_mute_set_live_only(true);
++            set_led_state();
++        }
++    }
++    if (!btn_is_pressed) {
++        btn_hold_notified = false;
++    }
++
+     // Single tap
+     if (event == BUTTON_EVENT_SINGLE_TAP) {
+         LOG_INF("single tap detected\n");
+         btn_last_event = event;
+ 
+-        notify_tap();
++        /* Custom build: one tap always starts or stops recording to the card
++         * (long buzz = stopped, short buzz = recording), and tells the Mac. */
++        local_toggle_mute();
++        set_led_state();
++        if (get_current_connection() != NULL) {
++            notify_tap();
++        }
+     }
+ 
+-    // Double tap
++    // Double tap: the Mac decides what it does.
+     if (event == BUTTON_EVENT_DOUBLE_TAP) {
+         LOG_INF("double tap detected\n");
+         btn_last_event = event;
+-        /* Notify only (3.0.21 behaviour). 3.0.23's offline local mute toggle
+-         * ignored the app's configured action and had no feedback (3.0.24). */
++        notify_double_tap();
+     }
+ 
++    // Triple tap: open the pairing window (white blinking light).
++    if (event == BUTTON_EVENT_TRIPLE_TAP) {
++        LOG_INF("triple tap detected\n");
++        btn_last_event = event;
++        pairing_window_open();
++        play_haptic_milli(150);
++        set_led_state();
++    }
++
++    // Four taps: power off.
++    if (event == BUTTON_EVENT_QUAD_TAP) {
++        LOG_INF("quad tap detected\n");
++        btn_last_event = event;
++        turnoff_all();
++    }
++
++    // Pairing window open and the button held 10 s: forget every paired device.
++    if (btn_is_pressed && !btn_wipe_done && pairing_window_active() &&
++        (current_time - btn_press_start_time) * BUTTON_CHECK_INTERVAL >= PAIRING_WIPE_HOLD_MS) {
++        btn_wipe_done = true;
++        pairing_wipe_all();
++        play_haptic_milli(500);
++        set_led_state();
++    }
++
+     // Long press, one time event
+     if (event == BUTTON_EVENT_LONG_PRESS && btn_last_event != BUTTON_EVENT_LONG_PRESS) {
+         LOG_INF("long press detected\n");
+         btn_last_event = event;
+-        turnoff_all();
++        /* Custom build: a long hold never powers the pendant off. Three taps do. */
+     }
+ 
+     // Releases, one time event
+     if (event == BUTTON_EVENT_RELEASE && btn_last_event != BUTTON_EVENT_RELEASE) {
+         LOG_PRINTK("release detected\n");
+         btn_last_event = event;
++        if (capture_mute_live_only()) {
++            capture_mute_set_live_only(false);
++            set_led_state();
++        }
+         notify_unpress();
+ 
+         // Reset
+diff -ru --exclude v2.9.0 --exclude out-* --exclude mod-extra.conf --exclude build fw-3026/firmware/omi/src/lib/core/capture_mute.c fw-3026-mod/omi/src/lib/core/capture_mute.c
+--- fw-3026/firmware/omi/src/lib/core/capture_mute.c	2026-12-07 15:18:02
++++ fw-3026-mod/omi/src/lib/core/capture_mute.c	2026-12-10 07:53:04
+@@ -2,6 +2,7 @@
+ 
+ #include <zephyr/logging/log.h>
+ 
++#include "mic.h"
+ #include "settings.h"
+ #ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
+ #include "sd_card.h"
+@@ -16,8 +17,30 @@
+ #endif
+ }
+ 
++static volatile bool live_only_active;
++
++void capture_mute_set_live_only(bool live_only)
++{
++    live_only_active = live_only && capture_mute_is_set();
++    LOG_INF("Live-only %s", live_only_active ? "on" : "off");
++    if (live_only_active) {
++        mic_wake();
++    }
++}
++
++bool capture_mute_live_only(void)
++{
++    return live_only_active && capture_mute_is_set();
++}
++
++bool capture_mute_should_tx(void)
++{
++    return !capture_mute_is_set() || live_only_active;
++}
++
+ int capture_mute_set(bool muted)
+ {
++    live_only_active = false;
+     int err = app_settings_save_muted(muted ? 1U : 0U);
+     if (err) {
+         LOG_ERR("Failed to persist mute=%u (err %d)", muted ? 1U : 0U, err);
+diff -ru --exclude v2.9.0 --exclude out-* --exclude mod-extra.conf --exclude build fw-3026/firmware/omi/src/lib/core/capture_mute.h fw-3026-mod/omi/src/lib/core/capture_mute.h
+--- fw-3026/firmware/omi/src/lib/core/capture_mute.h	2026-12-07 15:18:02
++++ fw-3026-mod/omi/src/lib/core/capture_mute.h	2026-12-10 05:22:32
+@@ -24,6 +24,17 @@
+  */
+ bool capture_mute_should_capture(void);
+ 
++/**
++ * Live-only mode (custom build). Volatile: the persisted mute stays set, so
++ * nothing is stored on the SD card, but frames may still go out over BLE to a
++ * connected client. Cleared on disconnect, on reboot and by any mute change.
++ */
++void capture_mute_set_live_only(bool live_only);
++bool capture_mute_live_only(void);
++
++/** True when a frame may be sent over BLE (not muted, or live-only). */
++bool capture_mute_should_tx(void);
++
+ /** Re-apply persisted mute after SD init (boot) or remount. */
+ void capture_mute_apply_runtime(void);
+ 
+diff -ru --exclude v2.9.0 --exclude out-* --exclude mod-extra.conf --exclude build fw-3026/firmware/omi/src/lib/core/mic.h fw-3026-mod/omi/src/lib/core/mic.h
+--- fw-3026/firmware/omi/src/lib/core/mic.h	2026-12-07 15:18:02
++++ fw-3026-mod/omi/src/lib/core/mic.h	2026-12-10 07:53:01
+@@ -27,4 +27,7 @@
+ /* True while the mic is in hardware AAD sleep (mic off, waiting for sound).
+  * Lets other subsystems (e.g. the status LED) drop to their lowest-power state. */
+ bool mic_in_aad_sleep(void);
++
++/* Ask a sleeping mic to wake now (no-op if it is already awake). */
++void mic_wake(void);
+ #endif
+diff -ru --exclude v2.9.0 --exclude out-* --exclude mod-extra.conf --exclude build fw-3026/firmware/omi/src/lib/core/power_control_gatt.h fw-3026-mod/omi/src/lib/core/power_control_gatt.h
+--- fw-3026/firmware/omi/src/lib/core/power_control_gatt.h	2026-12-07 15:18:02
++++ fw-3026-mod/omi/src/lib/core/power_control_gatt.h	2026-12-10 05:22:32
+@@ -10,6 +10,8 @@
+     OMI_POWER_CMD_ACTIVE = 0x00,
+     OMI_POWER_CMD_POWER_OFF = 0x01,
+     OMI_POWER_CMD_PAUSE_CAPTURE = 0x02,
++    /* Custom build: stay muted for storage, but allow live BLE audio. */
++    OMI_POWER_CMD_LIVE_ONLY = 0x03,
+ } omi_power_cmd_t;
+ 
+ /* Implemented by the transport's dedicated shutdown thread. */
+@@ -28,12 +30,21 @@
+     if (command == OMI_POWER_CMD_POWER_OFF) {
+         return power_control_schedule_off() < 0 ? BT_GATT_ERR(BT_ATT_ERR_UNLIKELY) : len;
+     }
+-    if (command != OMI_POWER_CMD_ACTIVE && command != OMI_POWER_CMD_PAUSE_CAPTURE) {
++    if (command != OMI_POWER_CMD_ACTIVE && command != OMI_POWER_CMD_PAUSE_CAPTURE &&
++        command != OMI_POWER_CMD_LIVE_ONLY) {
+         return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+     }
+     if (power_control_off_pending()) {
+         return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+     }
++    if (command == OMI_POWER_CMD_LIVE_ONLY) {
++        /* Persist the mute first so storage stays blocked even if power fails. */
++        if (capture_mute_set(true)) {
++            return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
++        }
++        capture_mute_set_live_only(true);
++        return len;
++    }
+     /* One durable pause owner for both UUIDs: disconnect/AAD cannot unmute.
+      * Keep sampling policy owned by mic.c; explicit mute gates TX and storage. */
+     if (capture_mute_set(command == OMI_POWER_CMD_PAUSE_CAPTURE)) {
+@@ -46,6 +57,9 @@
+ {
+     if (off || power_control_off_pending()) {
+         return OMI_POWER_CMD_POWER_OFF;
++    }
++    if (capture_mute_live_only()) {
++        return OMI_POWER_CMD_LIVE_ONLY;
+     }
+     return capture_mute_is_set() ? OMI_POWER_CMD_PAUSE_CAPTURE : OMI_POWER_CMD_ACTIVE;
+ }
+diff -ru --exclude v2.9.0 --exclude out-* --exclude mod-extra.conf --exclude build fw-3026/firmware/omi/src/lib/core/storage.c fw-3026-mod/omi/src/lib/core/storage.c
+--- fw-3026/firmware/omi/src/lib/core/storage.c	2026-12-07 15:18:02
++++ fw-3026-mod/omi/src/lib/core/storage.c	2026-12-10 17:12:49
+@@ -95,18 +95,18 @@
+     BT_GATT_PRIMARY_SERVICE(&storage_service_uuid),
+     BT_GATT_CHARACTERISTIC(&storage_write_uuid.uuid,
+                            BT_GATT_CHRC_WRITE | BT_GATT_CHRC_NOTIFY,
+-                           BT_GATT_PERM_WRITE,
++                           BT_GATT_PERM_WRITE_ENCRYPT,
+                            NULL,
+                            storage_write_handler,
+                            NULL),
+-    BT_GATT_CCC(storage_config_changed_handler, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
++    BT_GATT_CCC(storage_config_changed_handler, BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT),
+     BT_GATT_CHARACTERISTIC(&storage_read_uuid.uuid,
+                            BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
+-                           BT_GATT_PERM_READ,
++                           BT_GATT_PERM_READ_ENCRYPT,
+                            storage_read_characteristic,
+                            NULL,
+                            NULL),
+-    BT_GATT_CCC(storage_config_changed_handler, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
++    BT_GATT_CCC(storage_config_changed_handler, BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT),
+ };
+ 
+ struct bt_gatt_service storage_service = BT_GATT_SERVICE(storage_service_attr);
+diff -ru --exclude v2.9.0 --exclude out-* --exclude mod-extra.conf --exclude build fw-3026/firmware/omi/src/lib/core/transport.c fw-3026-mod/omi/src/lib/core/transport.c
+--- fw-3026/firmware/omi/src/lib/core/transport.c	2026-12-07 15:18:02
++++ fw-3026-mod/omi/src/lib/core/transport.c	2026-12-10 21:56:37
+@@ -226,25 +226,25 @@
+     BT_GATT_PRIMARY_SERVICE(&audio_service_uuid),
+     BT_GATT_CHARACTERISTIC(&audio_characteristic_data_uuid.uuid,
+                            BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
+-                           BT_GATT_PERM_READ,
++                           BT_GATT_PERM_READ_ENCRYPT,
+                            audio_data_read_characteristic,
+                            NULL,
+                            NULL),
+-    BT_GATT_CCC(audio_ccc_config_changed_handler, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
++    BT_GATT_CCC(audio_ccc_config_changed_handler, BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT),
+     BT_GATT_CHARACTERISTIC(&audio_characteristic_format_uuid.uuid,
+                            BT_GATT_CHRC_READ,
+-                           BT_GATT_PERM_READ,
++                           BT_GATT_PERM_READ_ENCRYPT,
+                            audio_codec_read_characteristic,
+                            NULL,
+                            NULL),
+ #ifdef CONFIG_OMI_ENABLE_SPEAKER
+     BT_GATT_CHARACTERISTIC(&audio_characteristic_speaker_uuid.uuid,
+                            BT_GATT_CHRC_WRITE | BT_GATT_CHRC_NOTIFY,
+-                           BT_GATT_PERM_WRITE,
++                           BT_GATT_PERM_WRITE_ENCRYPT,
+                            NULL,
+                            audio_data_write_handler,
+                            NULL),
+-    BT_GATT_CCC(audio_ccc_config_changed_handler, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE), //
++    BT_GATT_CCC(audio_ccc_config_changed_handler, BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT), //
+ #endif
+ 
+ };
+@@ -296,40 +296,40 @@
+     BT_GATT_PRIMARY_SERVICE(&settings_service_uuid),
+     BT_GATT_CHARACTERISTIC(&settings_dim_ratio_characteristic_uuid.uuid,
+                            BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE,
+-                           BT_GATT_PERM_READ | BT_GATT_PERM_WRITE,
++                           BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT,
+                            settings_dim_ratio_read_handler,
+                            settings_dim_ratio_write_handler,
+                            NULL),
+     BT_GATT_CHARACTERISTIC(&settings_mic_gain_characteristic_uuid.uuid,
+                            BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE,
+-                           BT_GATT_PERM_READ | BT_GATT_PERM_WRITE,
++                           BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT,
+                            settings_mic_gain_read_handler,
+                            settings_mic_gain_write_handler,
+                            NULL),
+     BT_GATT_CHARACTERISTIC(&settings_charging_status_characteristic_uuid.uuid,
+                            BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY,
+-                           BT_GATT_PERM_READ,
++                           BT_GATT_PERM_READ_ENCRYPT,
+                            settings_charging_status_read_handler,
+                            NULL,
+                            NULL),
+-    BT_GATT_CCC(charging_status_ccc_config_changed_handler, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
++    BT_GATT_CCC(charging_status_ccc_config_changed_handler, BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT),
+     /* Appended so charging notify stays on attrs[6]. */
+     BT_GATT_CHARACTERISTIC(&settings_mute_characteristic_uuid.uuid,
+                            BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE,
+-                           BT_GATT_PERM_READ | BT_GATT_PERM_WRITE,
++                           BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT,
+                            settings_mute_read_handler,
+                            settings_mute_write_handler,
+                            NULL),
+     /* Append to preserve the charging notification's attrs[6]. */
+     BT_GATT_CHARACTERISTIC(&settings_power_control_characteristic_uuid.uuid,
+                            BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE,
+-                           BT_GATT_PERM_READ | BT_GATT_PERM_WRITE,
++                           BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT,
+                            settings_power_control_read_handler,
+                            settings_power_control_write_handler,
+                            NULL),
+     BT_GATT_CHARACTERISTIC(&settings_device_name_characteristic_uuid.uuid,
+                            BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE,
+-                           BT_GATT_PERM_READ | BT_GATT_PERM_WRITE,
++                           BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT,
+                            settings_device_name_read_handler,
+                            settings_device_name_write_handler,
+                            NULL),
+@@ -410,13 +410,13 @@
+     BT_GATT_PRIMARY_SERVICE(&time_sync_service_uuid),
+     BT_GATT_CHARACTERISTIC(&time_sync_write_characteristic_uuid.uuid,
+                            BT_GATT_CHRC_WRITE,
+-                           BT_GATT_PERM_WRITE,
++                           BT_GATT_PERM_WRITE_ENCRYPT,
+                            NULL,
+                            time_sync_write_handler,
+                            NULL),
+     BT_GATT_CHARACTERISTIC(&time_sync_read_characteristic_uuid.uuid,
+                            BT_GATT_CHRC_READ,
+-                           BT_GATT_PERM_READ,
++                           BT_GATT_PERM_READ_ENCRYPT,
+                            time_sync_read_handler,
+                            NULL,
+                            NULL),
+@@ -618,6 +618,15 @@
+     BT_DATA(BT_DATA_UUID128_ALL, audio_service_uuid.val, sizeof(audio_service_uuid.val)),
+ };
+ 
++/* Custom build: while the pairing window is open the pendant also announces itself
++ * as a mouse, so the macOS Bluetooth list shows it. 29 of 31 bytes. */
++static const struct bt_data bt_ad_pairing[] = {
++    BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
++    BT_DATA(BT_DATA_UUID128_ALL, audio_service_uuid.val, sizeof(audio_service_uuid.val)),
++    BT_DATA_BYTES(BT_DATA_GAP_APPEARANCE, BT_BYTES_LIST_LE16(BT_APPEARANCE_HID_MOUSE)),
++    BT_DATA_BYTES(BT_DATA_UUID16_ALL, BT_UUID_16_ENCODE(BT_UUID_HIDS_VAL)),
++};
++
+ /* BLE RX publishes only pending bytes. HCI calls consume a worker-local snapshot. */
+ static char adv_device_name[MAX_DEVICE_NAME_LEN] = CONFIG_BT_DEVICE_NAME;
+ /* Initialized once at boot, before advertising or accepting a rename. */
+@@ -627,13 +636,8 @@
+ 
+ static void prepare_default_device_name(void)
+ {
+-    char unit_id[UNIT_ID_HEX_LEN + 1];
+-    if (unit_id_get(unit_id, sizeof(unit_id)) == 0) {
+-        snprintf(default_device_name,
+-                 sizeof(default_device_name),
+-                 CONFIG_BT_DEVICE_NAME " %.4s",
+-                 &unit_id[UNIT_ID_HEX_LEN - SHORT_UNIT_ID_LEN]);
+-    }
++    /* Custom build: no unit-id suffix; the default name is just "Omi". */
++    snprintf(default_device_name, sizeof(default_device_name), "%s", CONFIG_BT_DEVICE_NAME);
+ }
+ 
+ static struct k_spinlock adv_name_lock;
+@@ -664,10 +668,13 @@
+     }
+ #endif
+     int result;
++    const bool pairing = pairing_window_active();
++    const struct bt_data *ad = pairing ? bt_ad_pairing : bt_ad;
++    const size_t ad_len = pairing ? ARRAY_SIZE(bt_ad_pairing) : ARRAY_SIZE(bt_ad);
+     if (start) {
+-        result = bt_le_adv_start(BT_LE_ADV_CONN, bt_ad, ARRAY_SIZE(bt_ad), scan_response, ARRAY_SIZE(scan_response));
++        result = bt_le_adv_start(BT_LE_ADV_CONN, ad, ad_len, scan_response, ARRAY_SIZE(scan_response));
+     } else {
+-        result = bt_le_adv_update_data(bt_ad, ARRAY_SIZE(bt_ad), scan_response, ARRAY_SIZE(scan_response));
++        result = bt_le_adv_update_data(ad, ad_len, scan_response, ARRAY_SIZE(scan_response));
+     }
+     if (!result) {
+         key = k_spin_lock(&adv_name_lock);
+@@ -721,6 +728,26 @@
+     k_work_reschedule(&adv_name_update_work, K_NO_WAIT);
+ }
+ 
++/* Re-send the advertising data after the pairing window opens or closes. This
++ * reuses the pending/retry path above, so it also applies after a disconnect. */
++static void advertising_refresh(void)
++{
++    k_spinlock_key_t key = k_spin_lock(&adv_name_lock);
++    ++adv_name_generation;
++    adv_name_pending = true;
++    adv_name_retries = 0;
++    k_spin_unlock(&adv_name_lock, key);
++    k_work_reschedule(&adv_name_update_work, K_NO_WAIT);
++}
++
++static struct k_work_delayable adv_window_end_work;
++
++static void adv_window_end_work_handler(struct k_work *work)
++{
++    ARG_UNUSED(work);
++    advertising_refresh();
++}
++
+ static void advertising_name_disconnected(void)
+ {
+     k_spinlock_key_t key = k_spin_lock(&adv_name_lock);
+@@ -1235,6 +1262,119 @@
+ }
+ 
+ //
++// Pairing window (custom build)
++//
++// A new device can pair only for PAIRING_WINDOW_MS after three button taps.
++// Already-paired devices are not affected by the window.
++//
++
++#define PAIRING_WINDOW_MS 90000
++#define PAIRING_WIPE_FLASH_MS 2000
++
++static volatile int64_t pairing_window_end_ms;
++static volatile int64_t pairing_wipe_flash_end_ms;
++
++bool pairing_window_active(void)
++{
++    int64_t end = pairing_window_end_ms;
++
++    if (end == 0) {
++        return false;
++    }
++    if (k_uptime_get() >= end) {
++        pairing_window_end_ms = 0;
++        return false;
++    }
++    return true;
++}
++
++bool pairing_wiped_recently(void)
++{
++    return k_uptime_get() < pairing_wipe_flash_end_ms;
++}
++
++struct bond_search {
++    const bt_addr_le_t *addr;
++    bool found;
++};
++
++static void bond_search_cb(const struct bt_bond_info *info, void *user_data)
++{
++    struct bond_search *search = user_data;
++
++    if (bt_addr_le_cmp(&info->addr, search->addr) == 0) {
++        search->found = true;
++    }
++}
++
++static bool peer_is_bonded(struct bt_conn *conn)
++{
++    struct bt_conn_info info;
++    struct bond_search search = {.addr = NULL, .found = false};
++
++    if (bt_conn_get_info(conn, &info) != 0 || info.type != BT_CONN_TYPE_LE) {
++        return false;
++    }
++    search.addr = info.le.dst;
++    bt_foreach_bond(BT_ID_DEFAULT, bond_search_cb, &search);
++    return search.found;
++}
++
++static void request_encryption(struct bt_conn *conn)
++{
++    int err = bt_conn_set_security(conn, BT_SECURITY_L2);
++
++    if (err) {
++        LOG_WRN("Could not request encryption (err %d)", err);
++    }
++}
++
++void pairing_window_open(void)
++{
++    pairing_window_end_ms = k_uptime_get() + PAIRING_WINDOW_MS;
++    if (!safe_mode_active()) {
++        advertising_refresh();
++        k_work_reschedule(&adv_window_end_work, K_MSEC(PAIRING_WINDOW_MS + 200));
++    }
++
++    struct bt_conn *conn = get_current_connection_ref();
++    if (conn != NULL) {
++        request_encryption(conn);
++        bt_conn_unref(conn);
++    }
++}
++
++void pairing_wipe_all(void)
++{
++    int err = bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
++
++    if (err) {
++        LOG_ERR("Could not clear pairings (err %d)", err);
++    }
++    pairing_wipe_flash_end_ms = k_uptime_get() + PAIRING_WIPE_FLASH_MS;
++}
++
++static enum bt_security_err pairing_accept_cb(struct bt_conn *conn, const struct bt_conn_pairing_feat *const feat)
++{
++    ARG_UNUSED(conn);
++    ARG_UNUSED(feat);
++    return pairing_window_active() ? BT_SECURITY_ERR_SUCCESS : BT_SECURITY_ERR_PAIR_NOT_ALLOWED;
++}
++
++static void pairing_complete_cb(struct bt_conn *conn, bool bonded)
++{
++    ARG_UNUSED(conn);
++    pairing_window_end_ms = 0;
++    advertising_refresh();
++    if (bonded) {
++        play_haptic_milli(60);
++    }
++}
++
++static const struct bt_conn_auth_cb pairing_auth_cb = {.pairing_accept = pairing_accept_cb};
++static struct bt_conn_auth_info_cb pairing_info_cb = {.pairing_complete = pairing_complete_cb};
++
++//
+ // Connection Callbacks
+ //
+ 
+@@ -1276,6 +1416,13 @@
+ 
+     LOG_INF("Transport connected");
+ 
++    /* Custom build: while pairing is open, ask any device to encrypt. A
++     * device that is already paired is always asked, which proves its saved
++     * key still works. */
++    if (pairing_window_active() || peer_is_bonded(conn)) {
++        request_encryption(conn);
++    }
++
+     // Log initial connection parameters
+     double connection_interval = info.le.interval * 1.25; // in ms
+     uint16_t supervision_timeout = info.le.timeout * 10;  // in ms
+@@ -1330,6 +1477,7 @@
+     mtu_recheck_attempts = 0;
+ 
+     is_connected = false;
++    capture_mute_set_live_only(false);
+ 
+     if (IS_ENABLED(CONFIG_SHELL_BT_NUS)) {
+         shell_bt_nus_disable();
+@@ -1714,7 +1862,7 @@
+ 
+ bool transport_audio_streaming(struct bt_conn *conn)
+ {
+-    return conn && capture_mute_should_capture() && current_mtu >= MINIMAL_PACKET_SIZE &&
++    return conn && capture_mute_should_tx() && current_mtu >= MINIMAL_PACKET_SIZE &&
+            bt_gatt_is_subscribed(conn, &audio_service.attrs[1], BT_GATT_CCC_NOTIFY);
+ }
+ 
+@@ -1932,7 +2080,7 @@
+ 
+             bool sent = false;
+             /* Issue #5054: a mute also stops frames already queued from reaching the phone. */
+-            if (conn && is_subscribed && capture_mute_should_capture()) {
++            if (conn && is_subscribed && capture_mute_should_tx()) {
+                 sent = push_to_gatt(conn);
+             }
+ 
+@@ -1959,8 +2107,14 @@
+                     write_to_storage(frame_session, packet_next_index);
+                 } else if (session_before != 0U) {
+                     write_to_storage(0U, packet_next_index);
+-                } else if (!sent) {
+-                    live_pack.invalidate_next = true;
++                } else {
++                    /* Custom build: no phone session, so a recording is stored
++                     * even while the Mac is listening. */
++                    if (is_sd_on()) {
++                        write_to_storage(0U, packet_next_index);
++                    } else {
++                        live_pack.invalidate_next = true;
++                    }
+                 }
+             } else {
+                 if (is_sd_on()) {
+@@ -2133,6 +2287,15 @@
+     // Configure callbacks
+     bt_conn_cb_register(&_callback_references);
+ 
++    /* Custom build: only accept a new pairing while the window is open. */
++    int pair_err = bt_conn_auth_cb_register(&pairing_auth_cb);
++    if (pair_err == 0) {
++        pair_err = bt_conn_auth_info_cb_register(&pairing_info_cb);
++    }
++    if (pair_err) {
++        LOG_WRN("Pairing callbacks not registered (err %d)", pair_err);
++    }
++
+     // Enable Bluetooth
+     err = bt_enable(NULL);
+     if (err) {
+@@ -2202,6 +2365,7 @@
+ 
+     // Start advertising
+     k_work_init_delayable(&adv_name_update_work, adv_name_update_work_handler);
++    k_work_init_delayable(&adv_window_end_work, adv_window_end_work_handler);
+     bt_gatt_service_register(&audio_service);
+     bt_gatt_service_register(&settings_service);
+     bt_gatt_service_register(&features_service);
+diff -ru --exclude v2.9.0 --exclude out-* --exclude mod-extra.conf --exclude build fw-3026/firmware/omi/src/lib/core/transport.h fw-3026-mod/omi/src/lib/core/transport.h
+--- fw-3026/firmware/omi/src/lib/core/transport.h	2026-12-07 15:18:02
++++ fw-3026-mod/omi/src/lib/core/transport.h	2026-12-10 11:27:00
+@@ -43,6 +43,13 @@
+ struct bt_conn *get_current_connection();
+ 
+ struct bt_conn *get_current_connection_ref(void);
++
++/* Custom build: pairing window. A new device can pair only while it is open. */
++bool pairing_window_active(void);
++void pairing_window_open(void);
++void pairing_wipe_all(void);
++bool pairing_wiped_recently(void);
++
+ void transport_set_bulk_sync(struct bt_conn *conn, bool active);
+ bool transport_audio_streaming(struct bt_conn *conn);
+ 
+diff -ru --exclude v2.9.0 --exclude out-* --exclude mod-extra.conf --exclude build fw-3026/firmware/omi/src/main.c fw-3026-mod/omi/src/main.c
+--- fw-3026/firmware/omi/src/main.c	2026-12-07 15:18:02
++++ fw-3026-mod/omi/src/main.c	2026-12-10 11:28:08
+@@ -80,11 +80,28 @@
+         return;
+     }
+ 
++    /* Custom build: solid red for 2 s after all pairings are cleared; white
++     * blinking while the pairing window is open. Both come before anything else. */
++    if (pairing_wiped_recently()) {
++        set_led_green(false);
++        set_led_blue(false);
++        set_led_red(true);
++        return;
++    }
++    if (pairing_window_active()) {
++        set_led_green(blink_toggle);
++        set_led_blue(blink_toggle);
++        set_led_red(blink_toggle);
++        blink_toggle = !blink_toggle;
++        return;
++    }
++
+ #ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
+     // If RTC not synced, blink red to warn user to connect phone app
++    /* Custom build: a yellow blink means the pendant clock is not set. */
+     if (!rtc_is_valid()) {
+-        set_led_green(is_charging);
+-        set_led_blue(!blink_toggle && is_connected);
++        set_led_green(is_charging || blink_toggle);
++        set_led_blue(false);
+         set_led_red(blink_toggle);
+         blink_toggle = !blink_toggle;
+         return;
+@@ -95,6 +112,12 @@
+     bool blue = false;
+     bool red = false;
+ 
++    /* Custom build: red = recording to the card, blue = hold-to-talk is live,
++     * purple = on but muted. Dark means powered off. Green is for charging. */
++    bool talking = capture_mute_live_only();
++    bool recording = !capture_mute_is_set() && !talking;
++    bool muted = capture_mute_is_set() && !talking;
++
+     if (is_charging) {
+ #ifdef CONFIG_OMI_ENABLE_BATTERY
+         // Solid green if battery is full (>= BATTERY_FULL_THRESHOLD_PERCENT)
+@@ -104,13 +127,13 @@
+ #endif
+         {
+             green = blink_toggle;
+-            blue = !blink_toggle && is_connected;
+-            red = !blink_toggle && !is_connected;
++            blue = !blink_toggle && (talking || muted);
++            red = !blink_toggle && (recording || muted);
+             blink_toggle = !blink_toggle;
+         }
+     } else {
+-        blue = is_connected;
+-        red = !is_connected;
++        blue = talking || muted;
++        red = recording || muted;
+     }
+ 
+     set_led_green(green);
+diff -ru --exclude v2.9.0 --exclude out-* --exclude mod-extra.conf --exclude build fw-3026/firmware/omi/src/mic.c fw-3026-mod/omi/src/mic.c
+--- fw-3026/firmware/omi/src/mic.c	2026-12-07 15:18:02
++++ fw-3026-mod/omi/src/mic.c	2026-12-10 07:53:00
+@@ -22,6 +22,7 @@
+ #include <zephyr/drivers/gpio.h>
+ #include <zephyr/sys/atomic.h>
+ 
++#include "lib/core/capture_mute.h"
+ #include "sd_card.h"
+ #include "storage.h"
+ #include "t5838_aad.h"
+@@ -361,8 +362,18 @@
+ #endif
+ }
+ 
++void mic_wake(void)
++{
+ #ifdef CONFIG_OMI_ENABLE_T5838_AAD
++    if (aad_thread_started && atomic_get(&aad_in_sleep)) {
++        atomic_set(&aad_wake_pending, 1);
++        k_sem_give(&aad_sem);
++    }
++#endif
++}
+ 
++#ifdef CONFIG_OMI_ENABLE_T5838_AAD
++
+ /* Force-disable the PDM hardware so the CLK/DIN pins revert to GPIO control.
+  * dmic STOP alone does not reliably release the CLK pin for FAKE2C bit-banging. */
+ static void pdm_hw_disable(void)
+@@ -410,6 +421,10 @@
+     atomic_set(&aad_in_sleep, 1);
+ 
+     atomic_clear(&aad_wake_pending);
++    if (capture_mute_live_only()) {
++        atomic_set(&aad_wake_pending, 1); /* live-only began during sleep entry */
++        k_sem_give(&aad_sem);
++    }
+     aad_wake_irq(true); /* arm: only real acoustic activity wakes now */
+ 
+     /* If WAKE is already HIGH at arm time (sound during entry) the edge would be
+@@ -479,7 +494,7 @@
+     if (atomic_cas(&aad_woke, 1, 0)) {
+         aad_last_voice_ms = now;
+     }
+-    if (average >= CONFIG_OMI_VAD_ABS_THRESHOLD) {
++    if (average >= CONFIG_OMI_VAD_ABS_THRESHOLD || capture_mute_live_only()) {
+         aad_last_voice_ms = now;
+     }
+     /* Sleep after a long silence whether online or offline. When connected, the
+Only in fw-3026-mod/scripts/ci/__pycache__: cv1_release.cpython-310.pyc
+Only in fw-3026-mod/scripts: dev_ota.py

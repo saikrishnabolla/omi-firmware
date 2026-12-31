@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Omi CV1 firmware updater over Bluetooth (MCUmgr / SMP). Python stdlib only.
+
+  omi-update.py check  <ota.zip>   read-only: show firmware slots, verify the zip
+  omi-update.py upload <ota.zip>   upload to the spare slot and verify; does not activate
+  omi-update.py install <ota.zip>  upload, verify, activate, reboot, confirm new version
+"""
+import hashlib, json, os, queue, re, struct, subprocess, sys, threading, time, zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BRIDGE = os.path.join(HERE, "omi-smp")
+MIN_BATTERY = max(50, int(os.environ.get("OMI_MIN_BATTERY", "50")))
+PACKET_CAP = 240
+
+
+def head(major, n):
+    if n < 24: return bytes([major << 5 | n])
+    if n < 256: return bytes([major << 5 | 24, n])
+    if n < 65536: return bytes([major << 5 | 25]) + struct.pack(">H", n)
+    if n < 2**32: return bytes([major << 5 | 26]) + struct.pack(">I", n)
+    return bytes([major << 5 | 27]) + struct.pack(">Q", n)
+
+
+def enc(o):
+    if o is True: return b"\xf5"
+    if o is False: return b"\xf4"
+    if isinstance(o, int): return head(0, o) if o >= 0 else head(1, -1 - o)
+    if isinstance(o, bytes): return head(2, len(o)) + o
+    if isinstance(o, str): b = o.encode(); return head(3, len(b)) + b
+    if isinstance(o, dict): return head(5, len(o)) + b"".join(enc(k) + enc(v) for k, v in o.items())
+    if isinstance(o, list): return head(4, len(o)) + b"".join(enc(v) for v in o)
+    raise TypeError(o)
+
+
+def dec(b, i=0):
+    ib = b[i]; major, ai = ib >> 5, ib & 31; i += 1
+    if major == 7:
+        if ai == 20: return False, i
+        if ai == 21: return True, i
+        if ai in (22, 23): return None, i
+        if ai == 25: return struct.unpack(">e", b[i:i+2])[0], i + 2
+        if ai == 26: return struct.unpack(">f", b[i:i+4])[0], i + 4
+        if ai == 27: return struct.unpack(">d", b[i:i+8])[0], i + 8
+        raise ValueError("cbor simple %d" % ai)
+    indefinite = ai == 31
+    if ai < 24: n = ai
+    elif ai == 24: n = b[i]; i += 1
+    elif ai == 25: n = struct.unpack(">H", b[i:i+2])[0]; i += 2
+    elif ai == 26: n = struct.unpack(">I", b[i:i+4])[0]; i += 4
+    elif ai == 27: n = struct.unpack(">Q", b[i:i+8])[0]; i += 8
+    elif indefinite: n = None
+    else: raise ValueError("cbor ai %d" % ai)
+    if major == 0: return n, i
+    if major == 1: return -1 - n, i
+    if major in (2, 3):
+        v = b[i:i+n]; i += n
+        return (v if major == 2 else v.decode()), i
+    if major == 4:
+        out = []
+        while (len(out) < n) if not indefinite else b[i] != 0xFF:
+            v, i = dec(b, i); out.append(v)
+        return out, i + (1 if indefinite else 0)
+    if major == 5:
+        out = {}; c = 0
+        while (c < n) if not indefinite else b[i] != 0xFF:
+            k, i = dec(b, i); v, i = dec(b, i); out[k] = v; c += 1
+        return out, i + (1 if indefinite else 0)
+    raise ValueError("cbor major %d" % major)
+
+
+class Pendant:
+    def __init__(self):
+        self.p = subprocess.Popen([BRIDGE, "omi", "smp"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        self.q = queue.Queue(); self.seq = 0; self.mtu = 20; self.buf = b""
+        threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._err, daemon=True).start()
+        t0 = time.time()
+        while True:
+            kind, val = self._get(max(0.1, 40 - (time.time() - t0)))
+            if kind == "I" and val.startswith("mtu="): self.mtu = int(val[4:])
+            if kind == "I" and val == "ready=1": break
+            if kind == "I" and val.startswith("error="): raise SystemExit("pendant: " + val)
+            if kind == "X": raise SystemExit("pendant disconnected during setup")
+
+    def _read(self):
+        for line in self.p.stdout:
+            line = line.strip()
+            if line.startswith("M "): self.q.put(("M", bytes.fromhex(line[2:])))
+            elif line.startswith("I "): self.q.put(("I", line[2:]))
+            elif line == "X": self.q.put(("X", None))
+        self.q.put(("X", None))
+
+    def _err(self):
+        for line in self.p.stderr:
+            if not line.startswith("saw:"): print("  [bridge]", line.strip())
+
+    def _get(self, timeout):
+        try: return self.q.get(timeout=timeout)
+        except queue.Empty: raise SystemExit("timed out waiting for the pendant")
+
+    def request(self, op, group, cid, payload, timeout=20):
+        body = enc(payload)
+        self.seq = (self.seq + 1) & 0xFF
+        pkt = struct.pack(">BBHHBB", op, 0, len(body), group, self.seq, cid) + body
+        if len(pkt) > min(self.mtu, PACKET_CAP + 4):
+            raise SystemExit("internal error: packet %d bytes exceeds link size %d" % (len(pkt), self.mtu))
+        self.p.stdin.write("S " + pkt.hex() + "\n"); self.p.stdin.flush()
+        t0 = time.time()
+        while True:
+            kind, val = self._get(max(0.1, timeout - (time.time() - t0)))
+            if kind == "X": raise SystemExit("pendant disconnected")
+            if kind != "M": continue
+            self.buf += val
+            if len(self.buf) < 8: continue
+            rop, _, rlen, rgroup, rseq, rid = struct.unpack(">BBHHBB", self.buf[:8])
+            if len(self.buf) < 8 + rlen: continue
+            data, self.buf = self.buf[8:8 + rlen], self.buf[8 + rlen:]
+            if rseq != self.seq: continue
+            resp, _ = dec(data)
+            return resp
+
+    def close(self):
+        try: self.p.stdin.write("Q\n"); self.p.stdin.flush()
+        except Exception: pass
+
+
+def bridge_info():
+    out = subprocess.run([BRIDGE, "omi", "info"], capture_output=True, text=True, timeout=60).stdout
+    return dict(l[2:].split("=", 1) for l in out.splitlines() if l.startswith("I ") and "=" in l)
+
+
+def load_image(zip_path):
+    with zipfile.ZipFile(zip_path) as z:
+        manifest = json.loads(z.read("manifest.json"))
+        files = manifest["files"]
+        if len(files) != 1: raise SystemExit("expected exactly one image in the zip, found %d" % len(files))
+        f = files[0]
+        if f.get("soc") != "nrf5340" or f.get("board") != "omi" or str(f.get("image_index")) != "0":
+            raise SystemExit("zip is not an Omi nRF5340 app image: %s" % f)
+        data = z.read(f["file"])
+    if len(data) != f["size"]: raise SystemExit("size does not match the manifest")
+    magic, load_addr, hdr_size, prot_tlv, img_size, flags = struct.unpack("<IIHHII", data[:20])
+    if magic != 0x96F3B83D: raise SystemExit("bad MCUboot image magic")
+    major, minor, rev, build = struct.unpack("<BBHI", data[20:28])
+    tlv_off = hdr_size + img_size + prot_tlv
+    tmagic, ttot = struct.unpack("<HH", data[tlv_off:tlv_off + 4])
+    if tmagic != 0x6907: raise SystemExit("bad TLV area")
+    want = None; p = tlv_off + 4
+    while p < tlv_off + ttot:
+        t, _, l = struct.unpack("<BBH", data[p:p + 4])
+        if t == 0x10: want = data[p + 4:p + 4 + l]
+        p += 4 + l
+    got = hashlib.sha256(data[:hdr_size + img_size + prot_tlv]).digest()
+    if want != got: raise SystemExit("image hash inside the file does not match its contents")
+    if tlv_off + ttot != len(data): raise SystemExit("unexpected trailing bytes in image")
+    return data, "%d.%d.%d" % (major, minor, rev), got
+
+
+def show_slots(pend):
+    r = pend.request(0, 1, 0, {})
+    if "images" not in r: raise SystemExit("unexpected reply to image list: %r" % r)
+    for im in r["images"]:
+        print("  slot %s  version %s  hash %s  active=%s confirmed=%s pending=%s permanent=%s" % (
+            im.get("slot"), im.get("version"), im.get("hash", b"").hex()[:16], im.get("active"),
+            im.get("confirmed"), im.get("pending"), im.get("permanent")))
+    return r["images"]
+
+
+def upload(pend, data):
+    sha = hashlib.sha256(data).digest(); off = 0; total = len(data); t0 = time.time(); last = -1
+    while off < total:
+        def build(n):
+            d = {"off": off, "data": data[off:off + n]}
+            if off == 0: d = {"image": 0, "len": total, "off": 0, "sha": sha, "data": data[:n]}
+            return d
+        n = min(PACKET_CAP, total - off)
+        while True:
+            body = enc(build(n))
+            if 8 + len(body) <= min(pend.mtu, PACKET_CAP + 4): break
+            n -= 1
+        if off + n < total: n -= n % 4
+        r = pend.request(2, 1, 1, build(n))
+        if r.get("rc", 0) != 0 or "err" in r: raise SystemExit("pendant rejected the upload at offset %d: %r" % (off, r))
+        new = r.get("off")
+        if new is None or new < 0 or new > total: raise SystemExit("bad offset in reply: %r" % r)
+        off = new
+        pct = off * 100 // total
+        if pct // 10 != last // 10: print("  uploaded %d%%  (%.0fs)" % (pct, time.time() - t0)); last = pct
+    print("  upload complete: %d bytes in %.0fs" % (total, time.time() - t0))
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1] not in ("check", "upload", "install"):
+        raise SystemExit(__doc__)
+    mode, zpath = sys.argv[1], sys.argv[2]
+    data, version, img_hash = load_image(zpath)
+    print("zip ok: Omi CV1 image %s, %d bytes, internal hash %s" % (version, len(data), img_hash.hex()[:16]))
+    info = bridge_info()
+    print("pendant: model=%s firmware=%s battery=%s%% charging=%s" % (
+        info.get("model"), info.get("fw"), info.get("battery"), info.get("charging")))
+    if info.get("model") != "Omi CV 1": raise SystemExit("this is not an Omi CV 1")
+    cur = tuple(int(x) for x in info["fw"].split("+")[0].split("."))
+    if cur > tuple(int(x) for x in version.split(".")): raise SystemExit("pendant runs %s, newer than this image: refusing a downgrade" % info["fw"])
+    same_version = cur == tuple(int(x) for x in version.split("."))
+    if mode != "check" and int(info.get("battery", 0)) < MIN_BATTERY:
+        raise SystemExit("battery is below %d%%: charge the pendant first" % MIN_BATTERY)
+
+    pend = Pendant()
+    try:
+        print("link size: %d bytes" % pend.mtu)
+        imgs = show_slots(pend)
+        slot0 = [i for i in imgs if i.get("slot") == 0]
+        if not slot0 or not slot0[0].get("active") or not slot0[0].get("confirmed"):
+            raise SystemExit("the running image is not confirmed; refusing to continue")
+        if same_version and slot0[0].get("hash") == img_hash:
+            raise SystemExit("the pendant already runs exactly this image")
+        if same_version: print("same version number, different image: the bootloader accepts this")
+        if mode == "check":
+            print("check passed. Nothing was written."); return
+        print("uploading...")
+        upload(pend, data)
+        imgs = show_slots(pend)
+        slot1 = [i for i in imgs if i.get("slot") == 1]
+        if not slot1 or slot1[0].get("hash") != img_hash:
+            raise SystemExit("the uploaded image does not match the expected hash; NOT activating")
+        print("uploaded image verified by the pendant (hash matches).")
+        if mode == "upload":
+            print("stopped before activation as requested."); return
+        print("activating...")
+        r = pend.request(2, 1, 0, {"hash": img_hash, "confirm": True})
+        if r.get("rc", 0) != 0 or "err" in r: raise SystemExit("activation refused: %r" % r)
+        imgs = show_slots(pend)
+        s1 = [i for i in imgs if i.get("slot") == 1]
+        if not s1 or not s1[0].get("pending"): raise SystemExit("image not marked pending; NOT rebooting")
+        print("rebooting the pendant. Keep it still and near the Mac; do not touch it.")
+        r = pend.request(2, 0, 5, {})
+        print("reset reply:", r)
+    finally:
+        pend.close()
+    print("waiting for the pendant to install and restart (up to 3 minutes)...")
+    time.sleep(25)
+    deadline = time.time() + 180
+    while time.time() < deadline:
+        try:
+            info = bridge_info()
+            if info.get("fw"):
+                print("pendant now reports firmware", info["fw"], "battery", info.get("battery"))
+                m = re.search(r"_v(\d+\.\d+\.\d+(?:\+[A-Za-z0-9.-]+)?)\.zip$", zpath)
+                expect = m.group(1) if m else version
+                print("SUCCESS" if info["fw"] == expect else "version differs from expected: %s" % expect)
+                return
+        except Exception:
+            pass
+        time.sleep(5)
+    print("pendant not seen yet. Wait a minute and run: ./omi-smp omi info")
+
+
+main()

@@ -1,0 +1,10 @@
+.build/
+local/
+__pycache__/
+.DS_Store
+*.pem
+*.key
+*.p12
+*.p8
+.env*
+recordings/
