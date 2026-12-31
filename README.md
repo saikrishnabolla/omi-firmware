@@ -2,35 +2,41 @@
 
 # Cue for Omi CV1
 
-If I’m going to wear a microphone all day, I want to know who can control it. And when I turn it off, I want to feel it stop.
+There’s a button on the Omi. Why do I need my phone to stop a recording?
 
-## Why we changed the firmware
+That was one of the things that bothered me about the pendant. I could [hold the button for three seconds](https://github.com/BasedHardware/omi/blob/Omi_CV1_v3.0.26/omi/firmware/omi/src/lib/core/button.c) and turn the whole thing off. But say I’m halfway through a conversation and someone asks me to stop recording. I just want to tap the button and know it’s off.
 
-**Who can send commands?** The [stock 3.0.26 firmware](https://github.com/BasedHardware/omi/blob/Omi_CV1_v3.0.26/omi/firmware/omi/src/lib/core/storage.c) allowed a connected device to send commands to the memory card over an unencrypted Bluetooth connection. We wanted pairing to be a choice you make with the pendant in your hand.
+The other thing bothered me more. Looking through [Omi’s code for version 3.0.26](https://github.com/BasedHardware/omi/blob/Omi_CV1_v3.0.26/omi/firmware/omi/src/lib/core/storage.c), we found that a connected device could send commands to the memory card over Bluetooth without encrypting the connection. That’s the same card that holds my conversations.
 
-In our [custom source](source/omi/src/lib/core/transport.c), three taps give a new device 90 seconds to pair. [Storage commands](source/omi/src/lib/core/storage.c) now require an encrypted Bluetooth connection. That protects the connection. It doesn’t encrypt recordings on the card or verify the identity of a new device during pairing.
+So we changed the software that runs on the pendant. Here’s where we landed.
 
-**How do I stop recording?** The [stock button](https://github.com/BasedHardware/omi/blob/Omi_CV1_v3.0.26/omi/firmware/omi/src/lib/core/button.c) could shut down the whole pendant with a three-second hold. What I wanted was to stop recording and leave the pendant on, even with my phone miles away.
+## One tap to record. One tap to stop.
 
-So we made a single tap start or stop recording on the pendant itself. A short buzz means it started. A long buzz means it stopped. Four taps turn the pendant off.
+A short buzz means you’re recording. A longer one means you’ve stopped. The difference matters because the pendant is usually hanging around your neck, where you can’t see the light. This works even if you leave your phone at home.
 
-That freed up the long press for dictation. **Hold to dictate. Tap to record.**
+When you’re back at your Mac, leave the pendant idle with recording off. [Cue](https://cue.saibolla.com) copies the recording and transcribes it on your Mac. Double-tap the pendant to open Inbox and listen back.
 
-## At your desk
+If you want to turn the whole thing off, tap four times.
 
-Put the cursor in a draft on your Mac. Hold the button, say “I’ll be there in ten minutes,” and let go. The pendant sends your voice to [Cue](https://cue.saibolla.com), which transcribes it on your Mac and puts the text in the draft. If the app won’t let Cue paste, press Command-V.
+## Who gets to pair with it?
 
-## Away from your desk
+You have to [tap three times](source/omi/src/lib/core/transport.c) before a new device can pair. It gets 90 seconds. We also changed the [memory card controls](source/omi/src/lib/core/storage.c) to require an encrypted Bluetooth connection.
 
-Say you have an idea on the walk home. Tap once, say it out loud, then tap again. The recording stays on the pendant’s memory card until you get back.
+Two things worth knowing: the pendant can’t tell which new device you meant to pair during those 90 seconds, and the recordings on the card itself are still unencrypted.
 
-When you’re back at your Mac, leave the pendant idle with recording off. Cue copies the audio and transcribes it. Double-tap to open Inbox. You can play the recording from there, even if Cue missed a word.
+## What do we do with the long press?
+
+Well, there’s a microphone right there. Why not use it to dictate on the Mac?
+
+Put your cursor in an email, hold the button, say “I’ll be there in ten minutes,” and let go. Cue puts those words in the email. If the app blocks the paste, press Command-V.
 
 <img src="docs/mac-devices.webp" width="840" alt="Cue’s Devices screen on Mac showing the connected Omi pendant and button guide">
 
-## Pair it with your Mac
+## Try it with Cue
 
-Disconnect the pendant from your phone first. Omi connects to one device at a time. In Cue, open **Devices → Omi pendant**. Tap three times, then choose **Pair Omi** while the light blinks white. Avoid holding the button during pairing. A long hold can clear saved pairings.
+Omi connects to one device at a time, so disconnect it from your phone first. In Cue on your Mac, open **Devices → Omi pendant**. Tap three times, then choose **Pair Omi** while the light blinks white.
+
+**Don’t hold the button while the light is blinking white.** A long hold during pairing can clear your saved pairings.
 
 | Button | What happens |
 | --- | --- |
@@ -40,11 +46,11 @@ Disconnect the pendant from your phone first. Omi connects to one device at a ti
 | Three taps | Start pairing |
 | Four taps | Turn off the pendant |
 
-## Which version?
+## What’s running on my pendant?
 
-**[3.0.26+gest9](images/Omi_CV1_OTA_v3.0.26+gest9.zip)** is the last build we tested on the pendant. This is an independent modification of [Omi’s CV1 firmware](https://github.com/BasedHardware/omi/releases/tag/Omi_CV1_v3.0.26). The button changes run on the pendant. Dictation, transcription and Inbox require Cue on the Mac.
+**[3.0.26+gest9](images/Omi_CV1_OTA_v3.0.26+gest9.zip)** is the last version we tested on my pendant. We built it on top of [Omi’s CV1 firmware](https://github.com/BasedHardware/omi/releases/tag/Omi_CV1_v3.0.26). You can record with the pendant alone. You’ll need Cue on a Mac for dictation, transcripts and Inbox.
 
-We saved the `gest9` package, but we don’t have its exact source. The [13 changed files](source/omi/) are from a later experiment. We haven’t verified `gest11` on a pendant. The [archive](archive/) explains what we kept.
+We kept the `gest9` package, but we don’t have the exact code we used to build it. The [code here](source/omi/), including the Bluetooth changes described above, comes from a later experiment. We haven’t tested `gest11` on a pendant. Here are the [earlier builds](images/) and [what we know about them](archive/).
 
 Read the [build and recovery guide](BUILD.md) before installing anything. The packages are for **Omi CV1 only**. Verify your recordings are safe first. This repository has no working installer.
 
