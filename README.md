@@ -2,9 +2,19 @@
 
 # Cue for Omi CV1
 
-If I’m replying to an email, I want my words to show up where the cursor is. If I have an idea on the walk home, I want to find it later.
+If I’m going to wear a microphone all day, I want to know who can control it. And when I turn it off, I want to feel it stop.
 
-We wanted to do both with the one button on the Omi pendant, without opening an app to switch modes. **Hold it to dictate. Tap it to record.**
+## Why we changed the firmware
+
+**Who can send commands?** The [stock 3.0.26 firmware](https://github.com/BasedHardware/omi/blob/Omi_CV1_v3.0.26/omi/firmware/omi/src/lib/core/storage.c) allowed a connected device to send commands to the memory card over an unencrypted Bluetooth connection. We wanted pairing to be a choice you make with the pendant in your hand.
+
+In our [custom source](source/omi/src/lib/core/transport.c), three taps give a new device 90 seconds to pair. [Storage commands](source/omi/src/lib/core/storage.c) now require an encrypted Bluetooth connection. That protects the connection. It doesn’t encrypt recordings on the card or verify the identity of a new device during pairing.
+
+**How do I stop recording?** The [stock button](https://github.com/BasedHardware/omi/blob/Omi_CV1_v3.0.26/omi/firmware/omi/src/lib/core/button.c) could shut down the whole pendant with a three-second hold. What I wanted was to stop recording and leave the pendant on, even with my phone miles away.
+
+So we made a single tap start or stop recording on the pendant itself. A short buzz means it started. A long buzz means it stopped. Four taps turn the pendant off.
+
+That freed up the long press for dictation. **Hold to dictate. Tap to record.**
 
 ## At your desk
 
@@ -12,7 +22,7 @@ Put the cursor in a draft on your Mac. Hold the button, say “I’ll be there i
 
 ## Away from your desk
 
-Tap once. A short buzz means the pendant is recording to its own memory card. Tap again to stop. You’ll feel a longer buzz. You can leave your phone at home.
+Say you have an idea on the walk home. Tap once, say it out loud, then tap again. The recording stays on the pendant’s memory card until you get back.
 
 When you’re back at your Mac, leave the pendant idle with recording off. Cue copies the audio and transcribes it. Double-tap to open Inbox. You can play the recording from there, even if Cue missed a word.
 
