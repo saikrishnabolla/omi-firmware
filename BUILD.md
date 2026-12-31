@@ -17,7 +17,7 @@ These are application-only Bluetooth updates. Each ZIP already contains the sign
 - [Button gestures](source/omi/src/lib/core/button.c) and [vibration](source/omi/src/haptic.c): tap to toggle recording, double-tap for Inbox, hold for dictation and triple-tap for pairing. Avoid long holds during pairing because they can erase saved pairings.
 - [Bluetooth](source/omi/src/lib/core/transport.c) and [settings](source/omi/omi.conf): one connection at a time. The experimental source allows four saved pairings and a 90-second pairing window.
 - [Microphone](source/omi/src/mic.c), [mute](source/omi/src/lib/core/capture_mute.c) and [storage](source/omi/src/lib/core/storage.c): check these together when changing where audio goes.
-- [Mac app](https://github.com/saikrishnabolla/cue/tree/main/Cue/Services/Pendant) and [tests](https://github.com/saikrishnabolla/cue/blob/main/CueTests/PendantTests.swift): check both sides when changing gesture timing or Bluetooth messages.
+- Test gesture timing and Bluetooth messages with the receiving app. The [Cue Mac app](https://cue.saibolla.com) is a separate project.
 
 ## Verify and build without a pendant
 

@@ -1,6 +1,8 @@
 <img src="docs/omi.svg" align="right" width="92" alt="Omi pendant">
 
-# Cue for Omi CV1
+# Omi Firmware
+
+Custom firmware for the Omi CV1 pendant. This is an independent project based on [Based Hardware’s firmware](https://github.com/BasedHardware/omi/tree/Omi_CV1_v3.0.26/omi/firmware).
 
 There’s a button on the Omi. Why do I need my phone to stop a recording?
 
@@ -61,4 +63,8 @@ python3 verify.py
 python3 tests/check_cv1_mtu.py source/omi/src/lib/core/transport.c
 ```
 
-The pendant illustration and Mac screenshot come from [Cue’s website](https://cue.saibolla.com). See [Omi’s license](LICENSE.omi) for the upstream code.
+## License
+
+We use the [MIT License](LICENSE) for our code, as Omi does. The [microphone driver](source/omi/src/mic.c) remains under the [Apache License 2.0](docs/Apache-2.0.txt). Third-party components in the firmware packages retain their own licenses.
+
+The pendant illustration and Mac screenshot come from [Cue’s website](https://cue.saibolla.com). The code license doesn’t cover the artwork or the Cue app.

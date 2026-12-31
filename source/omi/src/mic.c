@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2023 Omi Inc.
+ * Modified by Sai Krishna Bolla in 2026 for microphone wake and capture control.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
