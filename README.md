@@ -10,7 +10,19 @@ That was one of the things that bothered me about the pendant. I could [hold the
 
 The other thing bothered me more. Looking through [Omi’s code for version 3.0.26](https://github.com/BasedHardware/omi/blob/Omi_CV1_v3.0.26/omi/firmware/omi/src/lib/core/storage.c), we found that a connected device could send commands to the memory card over Bluetooth without encrypting the connection. That’s the same card that holds my conversations.
 
-So we changed the software that runs on the pendant. Here’s where we landed.
+## What else can one button do?
+
+Omi already knew the difference between one tap and two. It told the connected app which one you’d done. But if I’d left my phone at home, there was no app around to do anything with that information.
+
+So we taught the pendant to handle recording and pairing on its own. We also added three and four taps, which freed up the long press for dictation.
+
+| Button | [Original Omi 3.0.26](https://github.com/BasedHardware/omi/blob/Omi_CV1_v3.0.26/omi/firmware/omi/src/lib/core/button.c) | [Our version](source/omi/src/lib/core/button.c) |
+| --- | --- | --- |
+| One tap | Tells the connected app | Starts or stops recording, even offline |
+| Two taps | Tells the connected app | Cue opens Inbox on your Mac |
+| Three taps | No separate action | Opens pairing for 90 seconds |
+| Four taps | No separate action | Turns off the pendant |
+| Hold | Turns off the pendant after three seconds | Dictates into your Mac until you let go |
 
 ## One tap to record. One tap to stop.
 
@@ -39,14 +51,6 @@ Put your cursor in an email, hold the button, say “I’ll be there in ten minu
 Omi connects to one device at a time, so disconnect it from your phone first. In Cue on your Mac, open **Devices → Omi pendant**. Tap three times, then choose **Pair Omi** while the light blinks white.
 
 **Don’t hold the button while the light is blinking white.** A long hold during pairing can clear your saved pairings.
-
-| Button | What happens |
-| --- | --- |
-| Hold and release | Dictate into the active app on your Mac |
-| One tap | Start or stop a recording on the pendant |
-| Two taps | Open Inbox on the connected Mac |
-| Three taps | Start pairing |
-| Four taps | Turn off the pendant |
 
 ## What’s running on my pendant?
 
